@@ -1,0 +1,52 @@
+"""Web API, shared by the server and the in-browser preview."""
+import core, agent
+
+
+def profile_token(b):
+    return core.create_user(b["diet"], b.get("allergens", []), b["city"], b.get("budget"))[0]
+
+
+def handle(method, path, token, body):
+    """Return (status, payload)."""
+    try:
+        b = body or {}
+        if path == "/api/eval/token":
+            return 200, {"token": profile_token(b)}
+        if path == "/api/auth/signup":
+            return 200, {"token": core.signup(**b)}
+        if path == "/api/auth/login":
+            return 200, {"token": core.login(b["email"], b["password"])}
+        u = core.auth(token)
+        if path == "/api/chat":
+            conv = str(b.get("conversation_id", "default"))[:64]
+            return 200, agent.chat(u, str(b["message"]), conv, b.get("meaning"), b.get("favorites"))
+        if path == "/api/needs_meaning":
+            return 200, {"needs": agent.needs_meaning(b["message"])}
+        s = agent.state(u, "default")
+        if path == "/api/profile":
+            # the on-screen profile controls: replace what was inferred from chat, keep the conversation
+            fresh = core.create_user(b["diet"], b.get("allergens", []), b["city"], b.get("budget"))[1]
+            if fresh["city"] != agent.effective(u, s)["city"]:
+                for line in core.view_cart(u)["items"]:
+                    core.add(u, line["dish_id"], 0, True)
+            s.update(sticky=True, diet=fresh["diet"], city=fresh["city"], budget=fresh["budget"] or 0,
+                     avoid=set(fresh["allergens"]), conf=None, options=None, queue=[], combine=None, ask=None)
+            u2 = agent.effective({**u, "allergens": []}, s)
+            for line in core.view_cart(u2)["items"]:
+                if line["blocked_reason"]:
+                    core.add(u, line["dish_id"], 0, True)
+            return 200, agent.snapshot(u, s)
+        if path == "/api/retrieve":
+            return 200, {"dishes": agent.retrieve(u, s, b.get("query", "")), **agent.snapshot(u, s)}
+        if path == "/api/tool":
+            result = agent.tool(u, str(b["name"]), b.get("args"))
+            return 200, {"result": result, "awaiting_yes": bool(s.get("conf")), **agent.snapshot(u, s)}
+        if path == "/api/cart":
+            return 200, core.view_cart(agent.effective(u, s))
+        if path == "/api/order":
+            return 200, core.track(u, str(b["order_id"]))
+        return 404, {"error": {"code": "NOT_FOUND", "message": "Unknown path"}}
+    except core.Err as e:
+        return 401 if e.body["error"]["code"] == "UNAUTHORIZED" else 422, e.body
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return 422, {"error": {"code": "BAD_REQUEST", "message": "That request was not valid."}}

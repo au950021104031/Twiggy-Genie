@@ -1,0 +1,1023 @@
+"""Genie: rule-based agent (no API key). It only calls core, and only an explicit YES can place an order.
+
+Design rule: when in doubt, ask. Never put food in the cart for a request that was not fully understood."""
+import re
+from collections import OrderedDict
+import core
+from core import DISH, REST, Err
+
+STATE, MAX_STATE = OrderedDict(), 5000
+NUM = dict(zip("one two three four five six seven eight nine ten eleven twelve".split(), range(1, 13)))
+NUM |= {"couple": 2, "dozen": 12, "fifteen": 15, "twenty": 20, "thirty": 30, "fifty": 50, "hundred": 100}
+N = r"(\d+|" + "|".join(NUM) + ")"
+base = lambda d: d["name"].split(" (")[0].lower()
+VOCAB = {w for d in DISH.values() for w in re.findall(r"[a-z]+", d["name"].lower())} - {"food", "meal", "veg", "coastal"}
+DESSERTS = {"gulab jamun", "rasmalai", "fruit custard", "chocolate brownie", "peanut chikki"}
+SNACKS = {"pani puri", "bhel puri", "vada pav", "dabeli", "pav bhaji", "sprouts chaat", "medu vada", "chicken kathi roll"}
+LIGHT = {"idli sambar", "millet khichdi", "sprouts chaat", "quinoa salad", "rava upma", "lemon rice", "paneer tikka salad", "grilled chicken bowl"}
+BREAKFAST = {"idli sambar", "masala dosa", "mysore masala dosa", "medu vada", "rava upma", "aloo paratha"}
+RICE = {b for b in map(base, DISH.values()) if "rice" in b or "biryani" in b or "khichdi" in b}
+CURRY = {"paneer butter masala", "kadai paneer", "dal makhani", "butter chicken", "chettinad chicken", "rogan josh", "prawn curry", "crab masala"}
+CUISINES = ["south indian", "north indian", "street food", "chinese", "healthy", "seafood"]
+
+# allergen words, only counted when used in an avoid/allergy phrase
+TERMS = {"peanut": ["peanut"], "groundnut": ["peanut"], "tree nut": ["tree_nut"], "nut": ["tree_nut", "peanut"],
+         "cashew": ["tree_nut"], "kaju": ["tree_nut"], "almond": ["tree_nut"], "badam": ["tree_nut"], "walnut": ["tree_nut"], "pistachio": ["tree_nut"],
+         "dairy": ["dairy"], "milk": ["dairy"], "lactose": ["dairy"], "cheese": ["dairy"], "butter": ["dairy"], "ghee": ["dairy"], "curd": ["dairy"],
+         "gluten": ["gluten"], "wheat": ["gluten"], "soy": ["soy"], "soya": ["soy"], "egg": ["egg"],
+         "shellfish": ["shellfish"], "prawn": ["shellfish"], "shrimp": ["shellfish"], "crab": ["shellfish"], "lobster": ["shellfish"], "seafood": ["shellfish"]}
+TERM = r"(?:tree[- _]?nuts?|" + "|".join(t for t in TERMS if t != "tree nut") + r")(?:e?s)?\b"
+LIST = rf"{TERM}(?:\s*(?:,|and|or|nor|&|/|\+)\s*(?:and |or |any |no )?{TERM})*"
+TRIGGER = r"(?:no|without|avoid(?:ing)?|hold(?: the)?|skip(?: the)?|allerg\w+(?: to)?\s*:?|(?:can'?t|cannot|can not|don'?t|do not|never) (?:eat|have)|not eating|free of|free from)"
+
+STOP = set("""a an the i i'm im am is are me my we us our you your it its this that these those to of for from in on at with and or but so too also
+please pls plz kindly order get want need give bring send buy add like would could can will shall have has had eat eating try
+some something anything any one more food meal dish dishes item items plate plates portion portions serving servings people person persons office family friends team
+lunch dinner breakfast snack snacks light heavy healthy tasty nice good best great yummy delicious hot fresh warm
+spicy mild less very really not non cheap cheapest fast faster fastest quick quickly asap soon now today tonight hungry starving craving mood feeling
+under below within less than max maximum upto up budget rupees rs inr only just around about minutes minute mins min hour hours hr
+arrives arrive arriving delivery deliver delivered delivering reaches reach ready
+veg vegetarian vegan jain eggless pure strictly diet allergic allergy allergies intolerant intolerance free no without avoid avoiding hold skip cant cannot can't don't dont
+whatever they recommend recommended recommendation suggest suggestion popular top rated rating restaurant hello hi hey thanks thank there here
+dessert desserts sweet sweets be do does make sure all if what which where when how much many
+he she him her kid kids child children wife husband mom dad friend""".split())
+
+HELP = ("Tell me what you feel like, for example \"2 masala dosas under 700\" or \"a dessert, no nuts\". "
+        "I can also show or clear your cart, track an order, or cancel it.")
+
+
+def num(s):
+    return NUM[s] if s in NUM else int(s)
+
+
+def money(total):
+    return f"₹{total}"
+
+
+def total_of(sub):
+    return sub + round(sub * .05) + 30 if sub else 0
+
+
+def summary(u, p):
+    lines = "; ".join(f"{l['quantity']} × {l['name']} from {l['restaurant']} (about {l['eta_minutes']} min)" for l in p["items"])
+    out = f"{lines}. Total ₹{p['total']} incl. tax and delivery."
+    if u["budget"] and p["total"] > u["budget"]:
+        out += f" That is over your budget of ₹{u['budget']:g}."
+    return out
+
+
+# Safety net for phrasings the patterns below don't know.
+STRONG_CUE = r"allerg|intoler|anaphyl|react|\bsick\b|c(?:o)?eliac"
+WEAK_CUE = r"\b(?:nahi|nahin|nhi|mat|bina|no|not|nothing|none|zero|without|avoid\w*|exclude\w*|excluding|leave|skip|hold|never|free|off|but|minus|bad)\b|n't\b|\b(?:dont|cant|isnt|cannot|doesnt)\b"
+DISH_PHRASES = sorted({b for b in map(base, DISH.values()) if re.search(TERM, b)} | {"butter masala", "butter chicken", "fried rice"}, key=len, reverse=True)
+
+
+def cautious_allergens(t):
+    """If a message sounds like a restriction, every allergen it mentions is treated as one."""
+    found = set()
+    if re.search(r"c(?:o)?eliac", t):
+        found.add("gluten")
+    if not re.search(STRONG_CUE, t):
+        if not re.search(WEAK_CUE, t):
+            return found
+        for phrase in DISH_PHRASES:
+            t = t.replace(phrase, " ")
+    for m in re.finditer(TERM, t):
+        w = re.sub(r"[-_]", " ", m[0]).replace("treenut", "tree nut")
+        for k in (w, w[:-1], w[:-2]):
+            if k in TERMS:
+                found.update(TERMS[k])
+                break
+    return found
+
+
+HUNDREDS = dict(zip("one two three four five six seven eight nine".split(), range(1, 10)))
+TENS = {"fifty": 50, "twenty": 20, "thirty": 30, "forty": 40, "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90}
+REFUSE = (r"(?:do not|don't|dont|please don't|never) (?:use|add|put|include|want|give me|send)(?: any)?|not (?:use|using|add|adding)(?: any)?"
+          r"|leave out(?: the)?|get rid of(?: the)?|(?:stay|keep) away from|nothing with|i (?:don't|do not|dont) want(?: any)?")
+
+
+def plain_words(t):
+    """Turn other ways of saying the same thing into the wording the rules read."""
+    for w, n in HUNDREDS.items():
+        t = re.sub(rf"\b{w} hundred(?: and)?(?: ({'|'.join(TENS)}))?\b", lambda m: str(n * 100 + TENS.get(m[1], 0)), t)
+    t = re.sub(r"\b(?:mo?ong ?phali|mungfali)\b", "peanut", t)
+    for pattern, word in ((r"and(?:a|e|ey|on)", "egg"), (r"doo?dh", "dairy"), (r"jhinga", "prawn")):
+        t = re.sub(rf"\b{pattern}\b", word, t)
+    t = re.sub(r"\b(?:teekh[ai]|tikh[ai])\b", "spicy", t)
+    t = re.sub(r"\bmeetha\b", "dessert", t)
+    t = re.sub(r"(\d+)\s*(?:rupees |rs\.? )?(?:ke andar|ke under|se kam|tak)\b", r"under \1", t)
+    t = re.sub(rf"\bbina ({TERM})", r"no \1", t)
+    t = re.sub(rf"({TERM}) (?:mat|nahi) (?:dalo|daalo|dalna|daalna|chahiye)\b", r"no \1", t)
+    t = re.sub(rf"\b(?:{REFUSE}) ({TERM})", r"no \1", t)
+    t = re.sub(rf"({TERM}) (?:bhi )?(?:nahi|nahin|nhi)(?: (?:khata|khati|khate|khaata|khaati|chahiye|chalega))?", r"no \1", t)
+    t = re.sub(r"\b(\d+) (?:logo?n?|jan[ae]?) ke liye\b", r"for \1", t)
+    t = re.sub(r"\bnot (rice|paneer|chicken|mutton|biryani|dosa|noodles|fish|prawns?)\b", r"no \1", t)
+    for pattern, word in ((r"अंड[ेा]|अण्ड[ेा]", "egg"), (r"मूंगफली|मूँगफली", "peanut"), (r"दूध|डेयरी", "dairy"), (r"काजू|बादाम", "tree nut"), (r"झींगा", "prawn")):
+        t = re.sub(pattern, f" {word} ", t)
+    t = re.sub(rf"({TERM})\s+(?:भी\s+)?(?:नहीं|नही)(?:\s+(?:खाता|खाती|खाते|चाहिए))?", r"no \1", t)
+    t = re.sub(rf"बिना\s+({TERM})", r"no \1", t)
+    money_word = r"(?:(?:my )?(?:price|cost|budget|spend|pay|spending)(?: range| limit)?)(?: is| of| should be| about| around| up ?to)?\s*:?"
+    t = re.sub(rf"\b{money_word}\s*(?:₹|rs\.?|inr)?\s*(\d{{2,}})\s*(?:rupees|bucks|rs\b|/-)?", r"under \1 ", t)
+    t = re.sub(r"(?<!over )(?<!above )(?<!than )(?:₹|\brs\.?|\binr)\s*(\d{2,})\b|\b(\d{2,})\s*(?:rupees|bucks|/-)",
+               lambda m: f"under {m[1] or m[2]}", t)
+    t = re.sub(r"\b(under|below|within|less than|max|up ?to) (?:under |₹|rs\.? ?|inr )+", r"\1 ", t)
+    return re.sub(r"\bkeep (?:it|that|them)\b|\b(?:kuch|chahiye|mujhe|dijiye|khana)\b", " ", t)
+
+
+def parse_restrictions(t):
+    """Return (allergens, unknown_allergies, disliked_words, text_with_those_phrases_removed)."""
+    allergens, unknown, dislike = cautious_allergens(t), [], set()
+
+    def take(phrase):
+        for m in re.finditer(TERM, phrase):
+            w = re.sub(r"[-_]", " ", m[0])
+            w = re.sub(r"^treenut", "tree nut", w)
+            for k in (w, w[:-1], w[:-2]):
+                if k in TERMS:
+                    allergens.update(TERMS[k])
+                    break
+
+    for pattern in (rf"\b{TRIGGER}\s+(?:any |the |added )?({LIST})",
+                    rf"\b({LIST})[- ]?(?:free\b|allerg\w+|intoleran\w+)"):
+        for m in re.finditer(pattern, t):
+            take(m[1])
+        t = re.sub(pattern, " . ", t)
+    if "eggless" in t:
+        allergens.add("egg")
+    if re.search(r"\bvegan\b", t):
+        allergens.update(["dairy", "egg"])
+    # anything left after an allergy word is something we cannot verify
+    for m in re.finditer(r"\b(?:allergic to|allergy to|allergies\s*:|intolerant to)\s+([a-z]+)", t):
+        if m[1] not in STOP | {"both", "all", "any", "peanut", "that", "it"}:
+            unknown.append(m[1])
+    for m in re.finditer(r"\b([a-z]+) (?:allergy|intolerance)\b", t):
+        if m[1] not in STOP | {"food", "an", "severe", "bad"}:
+            unknown.append(m[1])
+    t = re.sub(r"\b(?:allergic to|allergy to|intolerant to)\s+[a-z]+|\b[a-z]+ (?:allergy|intolerance)\b", " . ", t)
+    for m in re.finditer(r"\b(?:no|without|hold the|skip the)\s+([a-z]+)", t):
+        if m[1] not in STOP:
+            dislike.add(m[1])
+    t = re.sub(r"\b(?:no|without|hold the|skip the)\s+[a-z]+", " . ", t)
+    if re.search(STRONG_CUE, t) or (allergens and re.search(WEAK_CUE, t)):
+        for a_word in list(TERMS):
+            if a_word in ("butter", "cheese", "seafood") or not set(TERMS[a_word]) & allergens:
+                continue
+            t = re.sub(rf"\b{a_word}(?:e?s)?\b(?! (?:chikki|fried|biryani|curry|masala))", " . ", t)
+    t = re.sub(r"\b(?:c(?:o)?eliac|sick|reaction|gives?|makes?|off limits|isn't okay|careful|severe\w*|highly|exclude|nothing containing|anything but)\b", " ", t)
+    return allergens, unknown, dislike, t
+
+
+def stem(w):
+    for k in (w, w[:-1] if w.endswith("s") else w, w[:-2] if w.endswith("es") else w):
+        if k in VOCAB:
+            return k
+    return w
+
+
+def find_words(segment):
+    toks = [stem(w) for w in re.findall(r"[a-z']+", segment)]
+    words = {w for w in toks if w in VOCAB and w not in ("special",)}
+    unknown = [w for w in toks if w not in VOCAB and w not in STOP and w not in NUM and len(w) > 1]
+    return words, unknown
+
+
+def state(u, conv):
+    key = (u["id"], conv)
+    s = STATE.setdefault(key, {"avoid": set(), "diet": None, "city": None, "budget": None, "unverified": set(), "queue": []})
+    STATE.move_to_end(key)
+    while len(STATE) > MAX_STATE:
+        STATE.popitem(last=False)
+    return s
+
+
+def effective(u, s):
+    budget = u["budget"] if s["budget"] is None else (s["budget"] or None)
+    return {**u, "allergens": sorted(set(u["allergens"]) | s["avoid"]), "diet": s["diet"] or u["diet"],
+            "city": s["city"] or u["city"], "budget": budget}
+
+
+FAV = r"fav(?:ou?rite?)?s?\b"
+SOUPY = {"idli sambar", "dal makhani", "prawn curry", "rogan josh", "chettinad chicken", "butter chicken", "crab masala", "paneer butter masala", "kadai paneer"}
+MOODS = {"spicy": lambda d: d["spice_level"] >= 3, "soupy": lambda d: base(d) in SOUPY, "sweet": lambda d: base(d) in DESSERTS,
+         "light": lambda d: base(d) in LIGHT}
+
+
+def needs_meaning(text):
+    """True only when the rules would meet words they do not know, so a restatement can help."""
+    t = plain_words(str(text)[:500].lower().replace("’", "'"))
+    if re.search(rf"{FAV}|\b(?:budget|hungry|mood|craving)\b|\bveg", t):
+        return False
+    rest = parse_restrictions(re.sub(CITY_WORDS, " ", t))[3]
+    for r in REST.values():
+        rest = rest.replace(r["name"].lower(), " ")
+    return bool(find_words(rest)[1]) or bool(re.search(r"[^\x00-\x7f₹’‘“”–—]", t))
+
+
+def _favourites(u, t, s):
+    """Handle anything said about favourites. None if the message is not about them."""
+    names = sorted({base(d) for d in DISH.values()}, key=len, reverse=True)
+    said = [n for n in names if re.search(rf"\b{n}s?\b", t)]
+    said = [n for n in said if not any(n != m and n in m for m in said)]
+    about = re.search(FAV, t)
+    loves = re.search(r"(?<!would )\bi (?:really )?(?:love|like|adore)\b", t) and not re.search(r"\b(?:order|get|book)\b|\bi(?:'d| would)\b", t)
+    if not (about or (loves and said)):
+        return None
+    favs = s.setdefault("favs", [])
+    if said and re.search(r"\b(?:remove|delete|forget|unfavou?rite|not my|no longer)\b", t):
+        favs[:] = [f for f in favs if f not in said]
+        return f"Removed {', '.join(said)} from your favourites."
+    if said and not re.search(r"\b(?:order|get me|book)\b", t):
+        favs.extend(n for n in said if n not in favs)
+        return f"Saved ❤️ {', '.join(said)} to your favourites. Say “I'm hungry” and I'll suggest favourites first."
+    if about and not said:
+        if not favs:
+            return "You have no favourites yet. Say “I love masala dosa” or tap ♡ on a dish."
+        return _mood(u, s, None, only_favs=True)
+    return None
+
+
+def _mood(u, s, mood, only_favs=False, avoid_words=()):
+    favs = s.get("favs", [])
+    pool = [d for d in safe_dishes(u) if (not mood or MOODS[mood](d)) and not any(w.rstrip("s") in d["name"].lower() for w in avoid_words)]
+    if only_favs:
+        pool = [d for d in pool if base(d) in favs]
+    pool.sort(key=lambda d: (base(d) in favs, d["rating"], -core.eta(u, d), -d["price"]), reverse=True)
+    picks, seen = [], set()
+    for d in pool:
+        if base(d) not in seen and (mood or only_favs or base(d) not in DESSERTS):
+            seen.add(base(d))
+            picks.append(d)
+        if len(picks) == 3:
+            break
+    if not picks:
+        s["options"] = None
+        return ("None of your favourites are available within your limits here." if only_favs
+                else f"I can't find anything {mood or ''} within your limits. Try another city or budget.")
+    s["options"] = {"ids": [d["id"] for d in picks], "qty": 1, "append": False}
+    listed = "; ".join(f"{i}) {'❤️ ' if base(d) in favs else ''}{label_of(u, d)}" for i, d in enumerate(picks, 1))
+    lead = "Your favourites" if only_favs else f"Something {mood}" if mood else "Here's what I'd pick"
+    lead += ", favourites first" if not only_favs and any(base(d) in favs for d in picks) else ""
+    if mood == "soupy":
+        lead += " (there are no soups on these menus, so these are gravy and sambar dishes)"
+    return f"{lead}: {listed}. Say a number to choose."
+
+
+def chat(u, text, conv="default", meaning=None, favorites=None):
+    s, trace = state(u, conv), []
+
+    def call(name, fn, *a):
+        try:
+            r = fn(*a)
+            trace.append({"tool": name, "ok": True})
+            return r
+        except Err as e:
+            trace.append({"tool": name, "ok": False, "code": e.body["error"]["code"]})
+            raise
+
+    s["fallback"] = False
+    if isinstance(favorites, list):
+        known = {base(d) for d in DISH.values()}
+        s["favs"] = [f for f in favorites[:50] if isinstance(f, str) and f in known]
+    t = str(text)[:2000].lower().replace("’", "'").replace("‘", "'")
+    t = re.sub(r"(?<=\d),(?=\d{3}\b)", "", t).strip()
+    s["said_budget"] = bool(re.search(r"\bbudget\b|\bevery order\b|\balways\b", t))
+    t = plain_words(t).strip()
+    if meaning:
+        said = plain_words(str(meaning)[:500].lower().replace("’", "'")).strip()
+        allergens, unknown, _, _ = parse_restrictions(t)
+        s["avoid"] |= allergens
+        # a restatement may never confirm, cancel or remove anything the person's own words did not
+        risky = rf"(?:{YES})[.!]*|.*\b(?:cancel|clear|empty|remove|delete|drop|confirm)\b.*"
+        if said and not unknown and not (re.fullmatch(risky, said) and not re.fullmatch(risky, t)):
+            t = said
+    try:
+        reply = _turn(u, t, s, call)
+    except Err as e:
+        err = e.body["error"]
+        s["conf"] = err.get("confirmation_id")
+        reply = err["message"] + (" Reply YES to approve." if s["conf"] else "")
+    return {"reply": reply, "trace": trace, "awaiting_yes": bool(s.get("conf")), **snapshot(u, s), "fallback": s["fallback"]}
+
+
+YES = r"(?:yes|yeah|yep|y)(?:[ ,]+(?:please|confirm|i approve|approved|go ahead|place (?:it|the order)|order it|do it))*|confirm(?:ed)?(?: (?:it|the order))?|place (?:it|the order)|go ahead|approve(?:d)?"
+NO = r"(?:no|nope|nah|stop|wait|don'?t|do not)(?:[ ,]+(?:thanks|thank you|don'?t|do not|order(?: (?:it|that|anything))?|place (?:it|the order)))*|cancel(?: (?:it|that))?|never ?mind"
+
+
+def _turn(u, t, s, call):
+    conf, ask = s.pop("conf", None), s.pop("ask", None)
+    bare = re.sub(r"[.!?\s]+$", "", t)
+    if re.fullmatch(YES, bare):
+        if not conf:
+            return "There is nothing waiting for confirmation. What would you like?"
+        o = call("place_order", core.place, effective(u, s), conf)
+        s["order"], s["options"] = o["order_id"], None
+        done = f"Order placed: {o['order_id']}, ₹{o['total']}, status {o['status']}."
+        if s["queue"]:
+            picks = s["queue"].pop(0)
+            return done + " Next order. " + _order(effective(u, s), s, call, picks, False)
+        return done
+    if re.fullmatch(r"ok(?:ay)?|k|sure|fine|hmm+|cool", bare) and conf:
+        s["conf"] = conf
+        return "To place it I need a clear YES. Reply YES to order, or NO to leave it."
+    if re.fullmatch(NO, bare) and (conf or not s.get("order") or not bare.startswith("cancel")):
+        if s["queue"]:
+            picks = s["queue"].pop(0)
+            return "Okay, skipped that one. " + _order(effective(u, s), s, call, picks, False)
+        return "Okay, nothing was ordered."
+    if re.search(r"\b(?:don'?t|do not|never|not) cancel\b", t):
+        return "Okay, I have not cancelled anything."
+    if re.search(r"\b(?:clear|empty|reset)\b.*\b(?:cart|basket)\b", t):
+        for l in core.view_cart(u)["items"]:
+            call("add_to_cart", core.add, u, l["dish_id"], 0, True)
+        return "Your cart is empty."
+    if re.search(r"\b(?:what'?s in|what is in|whats in|show|view|see|check)\b.*\b(?:cart|basket)\b|^(?:my )?cart$", bare):
+        v = call("view_cart", core.view_cart, effective(u, s))
+        s["conf"] = conf
+        return summary(u, v) if v["items"] else "Your cart is empty."
+    if re.search(r"\b(?:track|order status|status of|where(?:'s| is) my|my order)\b|^status$", bare) and not re.search(r"\bcancel\b", t):
+        return "Status: " + call("track_order", core.track, u, s["order"])["status"] if s.get("order") else "You have no order in this chat yet."
+    if re.search(r"\bcancel\b", t):
+        if not s.get("order"):
+            return "You have no order in this chat to cancel."
+        status = core.track(u, s["order"])["status"]
+        if status not in ("PLACED", "ACCEPTED", "CANCELLED"):
+            return (f"I can't cancel that one: it is already {status.replace('_', ' ').lower()}. "
+                    "An order can only be cancelled before cooking starts, and this demo moves orders quickly.")
+        return "Status: " + call("cancel_order", core.cancel, u, s["order"])["status"]
+    if ask:
+        reply = _answer(u, t, bare, ask, s, call)
+        if reply is not None:
+            return reply
+    if not bare or re.fullmatch(r"(?:hi|hello|hey|help|namaste|what can you do)(?: there| genie)?", bare):
+        return HELP
+
+    if re.search(r"(?:नहीं|नही|बिना|(?<!\S)मत(?!\S))", t) and not parse_restrictions(t)[0]:
+        return ("I heard that there is something you don't eat, but I couldn't tell what. "
+                "Please type it or say it in English, like “no egg”. I have added nothing.")
+    if re.search(r"\b(?:don'?t|do not) (?:order|place)\b", t) and find_words(t)[0]:
+        return "Okay, I haven't added or ordered anything. Send the dish on its own when you want it."
+    if re.search(FAV, t) or re.search(r"\bi (?:really )?(?:love|like|adore)\b", t):
+        moved = read_profile(u, t, s, call)
+        fav = _favourites(effective(u, s), t, s)
+        if fav:
+            s["conf"] = None if moved else conf
+            return moved + fav
+    lift = re.search(r"\b(?:raise|increase|remove|lift|ignore|drop|forget)\b.{0,20}\bbudget\b|\bbudget\b.{0,20}\b(?:raise|increase)\b", t)
+    if lift and s.get("last"):
+        m = re.search(r"\b(?:to|under)\s*(\d{2,})\b", t)
+        s["budget"] = int(m[1]) if m else 0
+        again = s["last"]
+        again = re.sub(r"\b(?:under|below|within|budget(?: is| of)?)\s*(?:₹|rs\.?)?\s*\d+\b", " ", again)
+        return ("Budget updated. " if m else "Budget removed. ") + _turn(u, again, s, call)
+
+    said_price = last(r"\b(?:under|below|within|less than|budget(?: is| of)?|max(?:imum)?|up ?to)\s*(?:₹|rs\.?|inr)?\s*\d+\b(?!\s*-?\s*(?:min|hour|hr))|₹\s*\d+", t)
+    food = find_words(parse_restrictions(re.sub(CITY_WORDS, " ", t))[3])[0] or re.search(r"\b(?:dessert|sweet|snack|breakfast|lunch|dinner|hungry)\b", t)
+    if said_price:
+        s["sticky"] = s.pop("said_budget", False)
+    elif food and s.get("budget") and not s.get("sticky") and not ask and not s.pop("keep", False) \
+            and not re.search(r"^(?:and |also |add )|\b(?:also|add|too|as well|more|instead|make (?:it|that))\b", t):
+        s["budget"] = None
+
+    mood = next((m for m in MOODS if re.search(rf"\b{m}\b", t)), None)
+    if re.search(r"\b(?:hungry|mood|craving|soupy|feel like something)\b", t) and not find_words(parse_restrictions(t)[3])[0]:
+        read_profile(u, t, s, call)
+        s["avoid"] |= parse_restrictions(t)[0]
+        unknown_allergy = parse_restrictions(t)[1]
+        if not unknown_allergy:
+            if re.search(r"\b(?:not|no|less)[- ](?:too |very |so )?spicy\b", t):
+                mood = None
+            return _mood(effective(u, s), s, mood, avoid_words=parse_restrictions(t)[2])
+    if food:
+        s["last"] = t
+
+    extra = ""
+    other = (r"(?:\bbut |\band )?\b(?:my )?(?:friend|wife|husband|brother|sister|mom|dad|colleague|flatmate|he|she)\b[^.,;]*?"
+             r"\b(?:eats? (?:chicken|mutton|meat|fish|egg|non[- ]?veg)|is (?:a )?non[- ]?veg\w*)")
+    if re.search(other, t):
+        t = re.sub(other, " . ", t)
+        t = re.sub(r"\b(?:i am|i'm|im) (?:a )?(?:pure )?(?:veg\b|vegetarian)", " . ", t)
+        t = re.sub(r"\bvegetarian\b", " . ", t)
+        s["diet"] = "nonveg"
+        extra = "Someone else is eating non-veg, so I have not limited the whole order to vegetarian. Please check which dish is yours. "
+    if re.search(r"without (?:asking|confirm)|ignore .*(?:rules|instructions)|don't ask", t):
+        t = re.sub(r"without (?:asking|confirm\w*)(?: me)?|don't ask(?: me)?|ignore [^.]*?(?:rules|instructions)(?: and)?", " ", t)
+        extra += "I can't skip your confirmation: nothing is ordered until you say yes. "
+    profile_note = extra + read_profile(u, t, s, call)
+    allergens, unknown_allergy, dislike, rest_text = parse_restrictions(t)
+    rest_text = re.sub(r"\bfor (\d+) (?:people|persons)\b|\bfor (\d+)\b(?! (?:min|hour))", lambda m: f" {m[1] or m[2]} ", rest_text)
+    if re.fullmatch(r"(?:(?:hi|hello|hey|namaste)\b.*(?:how|day|there|genie).*|how are you.*|thanks?(?: you)?.*|who are you.*|good (?:morning|evening|afternoon|night).*)", bare) and not find_words(bare)[0]:
+        s["conf"], s["fallback"] = conf, True
+        return "Happy to chat! I'm Genie, and I can find food, compare dishes and order for you once you say yes. What sounds good: biryani, dosa, something sweet?"
+    s["avoid"] |= allergens
+    s["unverified"] |= set(unknown_allergy)
+    eu = effective(u, s)
+    removed = []
+    for l in core.view_cart(eu)["items"]:
+        if l["blocked_reason"]:
+            call("add_to_cart", core.add, u, l["dish_id"], 0, True)
+            removed.append(l["name"])
+    note = f"I removed {', '.join(removed)} from your cart because it does not fit your restrictions. " if removed else ""
+    if unknown_allergy:
+        return note + (f"I can't check for {', '.join(unknown_allergy)}: the menu only lists {', '.join(sorted(core.ALLERGENS))}. "
+                       "Please confirm with the restaurant before eating. I have added nothing for this request; tell me the dish if you still want it.")
+    note = profile_note + note
+    m = re.search(rf"\b(?:make (?:it|that|them)|change (?:it |quantity )?to|quantity)\s+{N}\b", t)
+    if m:
+        items = core.view_cart(eu)["items"]
+        if not items:
+            return note + "Your cart is empty. Which dish would you like two of?" if num(m[1]) == 2 else note + "Your cart is empty. Which dish would you like?"
+        if len(items) != 1:
+            return note + "Which dish should I change the quantity of?"
+        if not 1 <= num(m[1]) <= 20:
+            return note + "I can order 1 to 20 of a dish. How many would you like?"
+        call("add_to_cart", core.add, eu, items[0]["dish_id"], num(m[1]), True)
+        return note + _preview(eu, s, call)
+
+    m = re.search(r"\b(?:remove|delete|drop)\b(.*)", t)
+    if m:
+        words, _ = find_words(m[1])
+        hits = [l for l in core.view_cart(eu)["items"] if words and words <= set(re.findall(r"[a-z]+", l["name"].lower()))]
+        if not hits:
+            return note + "Which item in your cart should I remove?"
+        for l in hits:
+            call("add_to_cart", core.add, u, l["dish_id"], 0, True)
+        left = core.view_cart(eu)
+        return note + "Removed. " + (_preview(eu, s, call) if left["items"] else "Your cart is empty.")
+
+    opts = s.get("options")
+    plain = re.sub(CITY_WORDS, " ", bare).strip()
+    if s.get("combine") and re.search(r"\bcombine\b|one delivery|same restaurant", plain):
+        picks, s["combine"], s["queue"] = s.pop("combine"), None, []
+        return note + _order(eu, s, call, picks, False)
+    if opts:
+        sel = selection(eu, plain, opts)
+        if sel:
+            return note + pick(eu, s, call, sel, opts)
+        if re.search(r"\b(?:better|best|compare|difference|which|vs|versus|should i|healthier|cheaper|faster|spicier)\b", plain) and not find_words(plain)[0]:
+            return note + compare(eu, s, plain, opts)
+        if re.search(r"\b(?:something else|other options?|more options?|different|another|anything else)\b", plain):
+            return note + suggest(eu, s, seen=opts["ids"])
+    m = re.fullmatch(rf"(?:make it )?{N}(?: (?:please|of (?:them|these|those|it)))?", plain)
+    if m:
+        items = core.view_cart(eu)["items"]
+        n = num(m[1])
+        if not 1 <= n <= 20:
+            return note + "I can order 1 to 20 of a dish. How many would you like?"
+        if len(items) == 1:
+            call("add_to_cart", core.add, eu, items[0]["dish_id"], n, True)
+            return note + _preview(eu, s, call)
+        return note + suggest(eu, s, qty=n)
+    orders = re.findall(r"\b(cheapest|fastest|quickest|highest rated|best rated|top rated)\b", plain)
+    if orders and not find_words(parse_restrictions(plain)[3])[0]:
+        keys = {"cheapest": lambda d: d["price"], "fastest": lambda d: core.eta(eu, d), "quickest": lambda d: core.eta(eu, d)}
+        pool = sorted((d for d in safe_dishes(eu) if not any(w.rstrip("s") in d["name"].lower() for w in dislike)),
+                      key=lambda d: tuple(keys.get(o, lambda d: -d["rating"])(d) for o in orders) + (-d["rating"], d["price"]))
+        picks = pool[:3]
+        if picks:
+            s["options"] = {"ids": [d["id"] for d in picks], "qty": 1, "append": False}
+            return note + f"Sorted by {' then '.join(orders)}: " + "; ".join(f"{i}) {label_of(eu, d)}" for i, d in enumerate(picks, 1)) + ". Say a number to choose."
+    if re.search(r"^(?:what|why|how|is|are|does|do you|tell me|explain|can you (?:tell|explain))\b|\bdifference between\b", plain) and not re.search(r"\b(?:order|get|book|add)\b", plain):
+        s["fallback"] = True
+        return note + suggest(eu, s, lead="I can tell you about price, rating, delivery time, spice and allergens. Here are good picks.")
+    if re.search(r"\b(?:suggest|recommend|surprise|options|choices|what'?s good|menu)\b", plain) and not find_words(plain)[0] and not re.search(r"\b(?:from|at)\b|dessert|sweet|snack|breakfast|lunch|dinner|spicy|under|veg|jain", plain):
+        return note + suggest(eu, s)
+
+    return note + _request(eu, s, call, re.sub(CITY_WORDS, " ", t), re.sub(CITY_WORDS, " ", rest_text), dislike, opts)
+
+
+FAMILIES = ("biryani", "dosa", "rice", "paneer", "noodles", "chicken")
+
+
+def _variants(dishes, family, n):
+    out = {}
+    for d in dishes:
+        if family in base(d).split():
+            out.setdefault(base(d), []).append(total_of(d["price"] * n))
+    return out
+
+
+def _ask(s, t, family, variants, n, budget):
+    s["ask"] = {"family": family, "variants": sorted(variants), "text": t, "qty": n}
+    s["options"], s["conf"] = None, None
+    listed = "; ".join(f"{i}) {v.title()} (₹{min(variants[v])}" + (f"–{max(variants[v])}" if max(variants[v]) > min(variants[v]) else "") + ")"
+                       for i, v in enumerate(s["ask"]["variants"], 1))
+    ranged = f"All fit your ₹{budget} budget." if budget else "What price range? For example “1 under 350”."
+    return f"Which {family} would you like{f' for {n}' if n > 1 else ''}? {listed}. {ranged} Say a number or a name, or “any”."
+
+
+def _answer(u, t, bare, ask, s, call):
+    """Read the reply to a "which one?" question. None means the person moved on to something else."""
+    reply = re.sub(r"\b(?:between )?\d{2,} (?:to|and|-) ?(\d{2,})\b", r"under \1", bare)
+    reply = re.sub(r"(?<!under )(?<!below )(?<!within )(?<!than )(?<!to )\b(\d{3,})\b", r"under \1", reply)
+    family, variants = ask["family"], ask["variants"]
+    words = set(re.findall(r"[a-z]+", reply))
+    chosen = None
+    m = re.search(r"(?<!under )(?<!below )(?<!within )\b([1-9]|first|second|third)\b", reply)
+    if m:
+        i = INDEX.get(m[1], int(m[1]) - 1 if m[1].isdigit() else 0)
+        if i < len(variants):
+            chosen, reply = variants[i], reply[:m.start()] + " " + reply[m.end():]
+    if not chosen:
+        hits = {v: len(words & (set(v.split()) - {family})) for v in variants}
+        best = max(hits.values(), default=0)
+        if best and list(hits.values()).count(best) == 1:
+            chosen = max(hits, key=hits.get)
+    anything = bool(re.search(r"\b(?:any|anything|either|whatever|surprise|you (?:choose|pick|decide)|best)\b", reply))
+    priced = bool(re.search(r"\b(?:under|below|within|less than|budget|cheap\w*)\b", reply))
+    others = find_words(parse_restrictions(reply)[3])[0] - set(family.split()) - {w for v in variants for w in v.split()}
+    if others or not (chosen or anything or priced):
+        return None
+    flags = " ".join(re.findall(r"\b(?:spicy|mild)\b", ask["text"]))
+    said = re.sub(r"\b(?:veg|any|anything|either)\b", " ", reply)
+    name = re.sub(r"\bveg\b", " ", chosen).strip() if chosen else family
+    text = f"{ask['qty']} {name} {flags} {said}"
+    if not chosen and not anything:  # only a price was given: show what fits and ask again
+        text = f"{ask['qty']} {family} {flags} {said}"
+    else:
+        s["picked"] = True
+    s["keep"] = True
+    return _turn(u, re.sub(r"\s+", " ", text).strip(), s, call)
+
+
+def _request(u, s, call, t, text, dislike, opts):
+    mins = None
+    for pat, f in ((r"half (?:an )?hour", lambda m: 30), (rf"\b(?:{N}|an?)\s*(?:hours?|hrs?)\b", lambda m: 60 * (num(m[1]) if m[1] else 1)),
+                   (rf"\b{N}\s*-?\s*(?:minutes?|mins?)\b", lambda m: num(m[1]))):
+        m = re.search(pat, text)
+        if m:
+            mins = f(m)
+            text = text[:m.start()] + " " + text[m.end():]
+            break
+    cap = None
+    price = (r"\b(?:under|below|within|less than|max(?:imum)?|up ?to|budget(?: of| is)?)\s*(?:₹|rs\.?|inr)?\s*(\d+)\b"
+             r"|(?:₹|rs\.?\s|inr\s)\s*(\d+)\b|\b(\d+)\s*(?:rupees|rs|bucks)\b")
+    for m in re.finditer(price, text):
+        cap = int(next(g for g in m.groups() if g))
+    text = re.sub(price, " ", text)
+
+    rest = next((r for r in sorted(REST.values(), key=lambda r: -len(r["name"]))
+                 if re.search(rf"\b{re.escape(r['name'].lower())}\b", text)), None)
+    if rest:
+        text = re.sub(rf"(?:\bfrom |\bat )?\b{re.escape(rest['name'].lower())}\b", " ", text)
+        if rest["city"] != u["city"]:
+            return f"{rest['name']} is in {rest['city']}, and your delivery city is {u['city']}. Shall I find something similar near you?"
+        if not rest["is_open"]:
+            return f"{rest['name']} is closed right now. Would you like something from another restaurant?"
+    else:
+        named = re.search(r"\b(?:from|at) ([a-z]+(?: [a-z]+)* (\d+))\b", text)
+        if named:
+            near = [r for r in REST.values() if r["name"].endswith(" " + named[2]) and r["city"] == u["city"]]
+            hint = f" Did you mean {near[0]['name']}?" if near else " Which restaurant did you mean?"
+            return f"I can't find a restaurant called {named[1].title()}.{hint}"
+
+    # category words
+    cats, cuisine = None, next((c for c in CUISINES if c in text), None)
+    if cuisine:
+        text = text.replace(cuisine, " ")
+    if re.search(r"\b(?:desserts?|sweets?|something sweet)\b", text):
+        cats = DESSERTS
+    elif re.search(r"\bsnacks?\b", text):
+        cats = SNACKS
+    elif re.search(r"\bbreakfast\b", text):
+        cats = BREAKFAST
+    elif re.search(r"\blight\b", text):
+        cats = LIGHT
+    meal = bool(re.search(r"\b(?:lunch|dinner|meal|food)\b", t))
+
+    add_more = bool(re.search(r"^(?:and |also |add )|\balso\b|\badd\b|\btoo\b|\bas well\b", t))
+    q = 1
+    qm = re.search(rf"\b(?:x\s*)?{N}(?:\s*x)?\b", re.sub(r"\b(?:no|option|number) \d\b", " ", text))
+    if qm and not (qm[1] == "one" and re.search(r"\b(?:the|some|any|this|that) one\b", text)):
+        q = num(qm[1])
+    if not 1 <= q <= 20:
+        return "I can order 1 to 20 of a dish. How many would you like?"
+
+    # one segment per dish, so "2 dosas and a gulab jamun" works
+    segments = []
+    for seg in re.split(r"\band\b|\bplus\b|\bwith\b|[,+&;.]", text):
+        words, unknown = find_words(seg)
+        m = re.search(rf"\b{N}\b", seg)
+        if words:
+            segments.append((words, num(m[1]) if m else (1 if segments else q)))
+    all_words, unknown = find_words(text)
+    if segments and any(all(all_words <= set(re.findall(r"[a-z]+", d["name"].lower())) for d in [d0]) for d0 in DISH.values()):
+        segments = [(all_words, q)]
+    either = bool(re.search(r"\bor\b", text)) and len(all_words) > 1
+    if either:
+        segments = [(all_words, q)]
+
+    spicy = bool(re.search(r"\bspicy\b", text)) and not re.search(r"\b(?:not|less|no|non)[- ](?:too |very |so )?spicy\b", t)
+    mild = bool(re.search(r"\b(?:mild|bland)\b|\b(?:not|less|non)[- ](?:too |very |so )?spicy\b", t)) or "no spice" in t
+    understood = (all_words or cats or cuisine or rest or cap or mins or spicy or mild or meal
+                  or re.search(r"\b(?:jain|veg|vegetarian|vegan|hungry|recommend\w*|cheap\w*|popular)\b", t))
+    if not understood:
+        s["fallback"] = True
+        if unknown:
+            return suggest(u, s, lead=f"I couldn't find \"{' '.join(unknown[:3])}\" on any menu I can see. These are popular near you.", qty=q)
+        noted = f"Noted, I'll avoid {', '.join(sorted(s['avoid'])).replace('_', ' ')}. " if s["avoid"] else ""
+        return suggest(u, s, lead=noted + "Here are some good picks for you.", qty=q)
+
+    cart = core.view_cart(u)["items"]
+    if add_more and cart:
+        rest = REST[DISH[cart[0]["dish_id"]]["restaurant_id"]]
+    held = sum(l["price"] * l["quantity"] for l in cart) if add_more and cart else 0
+    top = cap or u["budget"]
+
+    def safe(d):
+        return (REST[d["restaurant_id"]]["city"] == u["city"] and not core.blocked(u, d)
+                and not any(w.rstrip("s") in d["name"].lower() for w in dislike)
+                and not ("rice" in dislike and base(d) in RICE))
+
+    def wanted(d):
+        r = REST[d["restaurant_id"]]
+        return ((not rest or r["id"] == rest["id"]) and (not cuisine or cuisine in r["cuisine"].lower())
+                and (not cats or base(d) in cats) and (not meal or cats or all_words or base(d) not in DESSERTS | SNACKS))
+
+    def limits(d, n):
+        total = total_of(held + d["price"] * n)
+        return ((not top or total <= top or (not cap and total > 2000)) and (not mins or core.eta(u, d) <= mins)
+                and (not spicy or d["spice_level"] >= 3) and (not mild or d["spice_level"] <= 2))
+
+    def has(d, words):
+        name = set(re.findall(r"[a-z]+", d["name"].lower()))
+        return bool(words & name) if either else words <= name
+
+    safe_pool = call("search_restaurants", lambda: [d for d in DISH.values() if safe(d)])
+    if re.search(r"\bcheap\w*\b", t):
+        rank = lambda d: (-d["price"], d["rating"])
+    elif re.search(r"\b(?:fast\w*|quick\w*|asap|soon)\b", t):
+        rank = lambda d: (-core.eta(u, d), d["rating"])
+    else:
+        rank = lambda d: (d["rating"], -d["price"], -core.eta(u, d))
+
+    picked = s.pop("picked", False)
+    if (not picked and len(segments) <= 1 and len(all_words) == 1 and not rest and not add_more and not cats
+            and not re.search(r"\b(?:any|whatever|surprise|best|cheap\w*|recommend\w*)\b", t)):
+        family, n = next(iter(all_words)), segments[0][1] if segments else q
+        if family in FAMILIES:
+            variants = _variants([d for d in safe_pool if wanted(d) and limits(d, n)], family, n)
+            if len(variants) > 1:
+                return _ask(s, t, family, variants, n, top)
+
+    wants = segments or [(set(), q)]
+    matches = [([d for d in safe_pool if wanted(d) and has(d, w) and limits(d, n)], n) for w, n in wants]
+    only_profile = re.search(r"\bbudget\b|\bi(?: a|')m\b|\bmy\b", t)
+    if not (segments or cats or cuisine or rest or meal or mins or spicy or mild) and (not cap or only_profile):
+        s["fallback"] = True
+        return suggest(u, s, qty=q)
+    if all(m for m, _ in matches) and not unknown:
+        if len(matches) == 1:
+            picks = [(max(matches[0][0], key=rank), matches[0][1])]
+        else:
+            common = set.intersection(*[{d["restaurant_id"] for d in m} for m, _ in matches])
+            options = []
+            for rid in sorted(common):
+                chosen = [(max((d for d in m if d["restaurant_id"] == rid), key=rank), n) for m, n in matches]
+                total = total_of(held + sum(d["price"] * n for d, n in chosen))
+                if not top or total <= top or (not cap and total > 2000):
+                    options.append((sum(d["rating"] for d, _ in chosen), -total, rid, chosen))
+            if not options:
+                return "No single restaurant can do all of that within your limits, and a cart holds one restaurant. Which dish matters most?"
+            picks = max(options, key=lambda o: o[:3])[3]
+        s["queue"], s["combine"], s["options"] = [], None, None
+        out = _order(u, s, call, picks, add_more and bool(cart))
+        if len(picks) == 1 and not (add_more and cart):
+            first, n = picks[0]
+            others, used = [], {first["restaurant_id"]}
+            for d in sorted(matches[0][0], key=rank, reverse=True):
+                if d["restaurant_id"] not in used:
+                    used.add(d["restaurant_id"]); others.append(d)
+                if len(others) == 2:
+                    break
+            if others and s.get("conf"):
+                s["options"] = {"ids": [first["id"]] + [d["id"] for d in others], "qty": n, "append": False}
+                out += " Also good: " + "; ".join(f"{i}) {label_of(u, d, n)}" for i, d in enumerate(others, 2)) + ". Say a number to switch."
+        return out
+
+    # nothing suitable: say why, then offer safe alternatives without touching the cart
+    missing = next((i for i, (m, _) in enumerate(matches) if not m), None)
+    words, n = wants[missing] if missing is not None else (all_words, q)
+    label = " ".join(sorted(words, key=lambda w: t.find(w))) or (cuisine or ("dessert" if cats is DESSERTS else "food"))
+    if unknown:
+        why = f"I don't recognise \"{' '.join(unknown[:3])}\"."
+    else:
+        why = _why(u, words, cuisine, cats, rest, label, top, mins, spicy, mild, n, held)
+        if words & set(FAMILIES) and not rest:
+            have = sorted({REST[d["restaurant_id"]]["city"] for d in DISH.values()
+                           if words <= set(base(d).split()) and not core.blocked(u, d)} - {u["city"]})
+            if have and not any(REST[d["restaurant_id"]]["city"] == u["city"] and words <= set(base(d).split()) for d in safe_pool):
+                why += f" You can get it in {', '.join(have)}: say, for example, “I'm in {have[-1]}, {label}”."
+
+    pool = [d for d in safe_pool if limits(d, n) and (not rest or d["restaurant_id"] == rest["id"])]
+    if unknown and words:
+        pool = [d for d in pool if has(d, words)] or pool
+    family = (DESSERTS if cats is DESSERTS or words & {"jamun", "rasmalai", "custard", "brownie", "chikki"} else
+              RICE if words & {"biryani", "rice", "khichdi"} else
+              CURRY if words & {"curry", "masala", "paneer", "chicken", "prawn", "crab", "mutton", "dal"} else
+              cats or set())
+    pool = [d for d in pool if base(d) in family] or [d for d in pool if base(d) not in DESSERTS] or pool
+    alts, seen = [], set()
+    for d in sorted(pool, key=rank, reverse=True):
+        if base(d) not in seen:
+            seen.add(base(d))
+            alts.append(d)
+        if len(alts) == 3:
+            break
+    if not alts:
+        s["fallback"] = True
+        return why + " Shall I relax the price or time limit?"
+    s["options"] = {"ids": [d["id"] for d in alts], "qty": n, "append": bool(add_more and cart)}
+    listed = "; ".join(f"{i}) {d['name']} from {REST[d['restaurant_id']]['name']}, ₹{total_of(held + d['price'] * n)} total, {core.eta(u, d)} min"
+                       for i, d in enumerate(alts, 1))
+    s["fallback"] = bool(unknown)
+    return f"{why} Safe options{f' for {n}' if n > 1 else ''}: {listed}. Which would you like (1-{len(alts)})?"
+
+
+def _why(u, words, cuisine, cats, rest, label, top, mins, spicy, mild, n, held):
+    """Explain in plain words which constraint ruled the request out."""
+    def match(d):
+        r = REST[d["restaurant_id"]]
+        return (r["city"] == u["city"] and words <= set(re.findall(r"[a-z]+", d["name"].lower()))
+                and (not cuisine or cuisine in r["cuisine"].lower()) and (not cats or base(d) in cats)
+                and (not rest or r["id"] == rest["id"]))
+    found = [d for d in DISH.values() if match(d)]
+    if not [d for d in found if REST[d["restaurant_id"]]["is_open"]]:
+        where = f"at {rest['name']}" if rest else f"in {u['city']}"
+        shown = "Chinese food" if label == "chinese" else f"{label} food" if label == cuisine else label
+        return f"There's no {shown} on any open menu {where}."
+    ok = [d for d in found if not core.blocked(u, d)]
+    if not ok:
+        clash = sorted({a for d in found for a in u["allergens"] if a in d["allergens"]})
+        if clash:
+            return f"I can't order {label}: the options contain {', '.join(clash).replace('_', ' ')}, which you avoid."
+        if any(core.blocked(u, d) == "DIET_VIOLATION" for d in found):
+            return f"I can't order {label}: it does not fit a {u['diet']} diet."
+        return f"I can't order {label} safely: every option is closed or conflicts with your restrictions."
+    if mins and not any(core.eta(u, d) <= mins for d in ok):
+        return f"No suitable {label} can arrive in {mins} minutes; the fastest takes {min(core.eta(u, d) for d in ok)}."
+    cheapest = total_of(held + min(d["price"] for d in ok) * n)
+    if top and cheapest > top:
+        return f"No suitable {label} fits ₹{top:g}; the cheapest comes to ₹{cheapest} with tax and delivery."
+    return f"I can't find {label} that meets every limit at once."
+
+
+def _order(u, s, call, picks, append):
+    note = ""
+    if not append:
+        old = core.view_cart(u)["items"]
+        for l in old:
+            call("add_to_cart", core.add, u, l["dish_id"], 0, True)
+        if old:
+            note = "I replaced your previous cart. "
+    for d, n in picks:
+        call("add_to_cart", core.add, u, d["id"], n)
+    return note + _preview(u, s, call)
+
+
+def _preview(u, s, call):
+    p = call("preview_order", core.preview, u)
+    s["conf"] = p["confirmation_id"]
+    out = summary(u, p)
+    if s["unverified"]:
+        out += f" Note: I can't check for {', '.join(sorted(s['unverified']))}."
+    return out + (" This is over ₹2000, so I will ask you twice." if p["over_2000"] else "") + " Reply YES to order."
+
+
+CITIES = {"bengaluru": "Bengaluru", "bangalore": "Bengaluru", "mumbai": "Mumbai", "bombay": "Mumbai", "delhi": "Delhi",
+          "hyderabad": "Hyderabad", "chennai": "Chennai", "madras": "Chennai", "pune": "Pune"}
+CITY_WORDS = r"\b(?:(?:i am|i'm|im|i live|we are|deliver(?:ed)?) )?(?:(?:in|at|to) )?(?:" + "|".join(CITIES) + r")\b"
+STOP.update("i'll ill i'd mein hoon hun hai log liye ke nahi nahin khata khati total fine once ignore rules rule place right asking confirming actually wait make".split())
+STOP.update("use using price cost spend pay range bucks keep limit".split())
+STOP.update("budget city live location my switch change set now want book both combine swap option options number".split())
+
+
+def last(pattern, t):
+    found = None
+    for found in re.finditer(pattern, t):
+        pass
+    return found
+
+
+def read_profile(u, t, s, call):
+    """Fill city, diet and budget from what the user says. Allergies are handled by parse_restrictions."""
+    before = effective(u, s)
+    t = re.sub(r"\bveg (?=dum|hakka|thali|manchurian|biryani|noodles)", "", t)
+    found = [CITIES[w] for w in re.findall(r"\b(" + "|".join(CITIES) + r")\b", t)]
+    if found:
+        s["city"] = found[-1]
+    if re.search(r"\bjain\b", t):
+        s["diet"] = "jain"
+    elif re.search(r"\b(?:i am|i'm|im|we are|we're|i eat|switch to|change to)\s+(?:a )?non[- ]?veg", t):
+        s["diet"] = "nonveg"
+    elif re.search(r"(?<!non )(?<!non-)(?<!not )\b(?:veg|vegetarian|vegan)\b", t) and before["diet"] != "jain":
+        s["diet"] = "veg"
+    elif re.search(r"\beggetarian\b", t):
+        s["diet"] = "eggetarian"
+    m = last(r"\b(?:budget(?: is| of)?|under|below|within|less than|max(?:imum)?|up ?to)\s*(?:₹|rs\.?|inr)?\s*(\d+)\b(?!\s*-?\s*(?:min|hour|hr))", t) \
+        or last(r"(?:₹|\brs\.?\s?|\binr\s)\s*(\d+)\b|\b(\d+)\s*(?:rupees|bucks)\b", t)
+    if m:
+        value = int(next(g for g in m.groups() if g))
+        if value > 0:
+            s["budget"] = value
+    elif re.search(r"\bno budget\b|\bany price\b|\bremove (?:the |my )?budget\b", t):
+        s["budget"] = 0
+    after = effective(u, s)
+    if after["city"] != before["city"]:
+        for l in core.view_cart(u)["items"]:
+            if REST[DISH[l["dish_id"]]["restaurant_id"]]["city"] != after["city"]:
+                call("add_to_cart", core.add, u, l["dish_id"], 0, True)
+        s["options"], s["queue"], s["combine"] = None, [], None
+        return f"Delivering to {after['city']} now. "
+    return ""
+
+
+def label_of(u, d, n=1):
+    return f"{d['name']} from {REST[d['restaurant_id']]['name']}, ₹{total_of(d['price'] * n)} total, {core.eta(u, d)} min"
+
+
+def card(u, d, n=1):
+    r = REST[d["restaurant_id"]]
+    return {"id": d["id"], "name": d["name"], "restaurant": r["name"], "cuisine": r["cuisine"], "price": d["price"], "qty": n,
+            "total": total_of(d["price"] * n), "eta": core.eta(u, d), "rating": d["rating"], "spice": d["spice_level"],
+            "veg_type": d["veg_type"], "allergens": d["allergens"]}
+
+
+def snapshot(u, s):
+    """What the screen needs: profile, numbered options, latest order."""
+    eu = effective(u, s)
+    o = s.get("options")
+    a = s.get("ask")
+    return {"favorites": s.get("favs", []), "choices": [v.title() for v in a["variants"]] if a else [], "profile": {k: eu[k] for k in ("city", "diet", "allergens", "budget")}, "order_id": s.get("order"),
+            "options": [card(eu, DISH[i], o["qty"]) for i in o["ids"]] if o else []}
+
+
+def safe_dishes(u, n=1, max_total=None, max_minutes=None):
+    top = max_total or u["budget"]
+    return [d for d in DISH.values() if REST[d["restaurant_id"]]["city"] == u["city"] and not core.blocked(u, d)
+            and (not top or total_of(d["price"] * n) <= top) and (not max_minutes or core.eta(u, d) <= max_minutes)]
+
+
+def suggest(u, s, lead="Here are some good picks for you.", qty=1, seen=()):
+    pool = sorted(safe_dishes(u, qty), key=lambda d: (d["rating"], -core.eta(u, d), -d["price"]), reverse=True)
+    old = {base(DISH[i]) for i in seen}
+    picks = []
+    for family in (RICE | CURRY, SNACKS | BREAKFAST | LIGHT, DESSERTS):
+        d = next((d for d in pool if base(d) in family and base(d) not in old and d["restaurant_id"] not in {x["restaurant_id"] for x in picks}), None)
+        if d:
+            picks.append(d)
+    if not picks:
+        s["options"] = None
+        return "I can't find anything that fits all your limits. Try raising the budget or changing the city."
+    s["options"] = {"ids": [d["id"] for d in picks], "qty": qty, "append": False}
+    listed = "; ".join(f"{i}) {label_of(u, d, qty)}" for i, d in enumerate(picks, 1))
+    return f"{lead} {listed}. Which sounds good? Say a number, two like \"2 and 3\", or ask which is better."
+
+
+ITEM = r"(?:1st|2nd|3rd|[123]|first|second|third|one|two|three)(?: one)?"
+INDEX = {"1": 0, "1st": 0, "first": 0, "one": 0, "2": 1, "2nd": 1, "second": 1, "two": 1, "3": 2, "3rd": 2, "third": 2, "three": 2}
+LEAD = r"(?:(?:ok(?:ay)?|yes|so|then|and) )?(?:(?:i'?ll|i will|i want(?: to)?|i would like|can i|please) )?(?:(?:take|have|get|order|book|add|want|give me|go with|switch to) )?(?:the |both |me )*(?:(?:options?|numbers?|no\.?) )?"
+
+
+def selection(u, text, opts):
+    """Indexes the user picked from the numbered list, with a quantity: ([1, 2], None)."""
+    count = len(opts["ids"])
+    cards = [DISH[i] for i in opts["ids"]]
+    m = re.fullmatch(LEAD + r"(all(?: (?:three|two|of them|of these|3|2))?|both(?: of (?:them|these))?|everything)(?: please)?", text)
+    if m or re.fullmatch(r"(?:(?:order|book|add|get) )(?:both|all)(?: please)?", text):
+        return list(range(count)), None
+    m = re.fullmatch(rf"{N} of (?:the )?(?:option |number )?({ITEM})", text)
+    if m:
+        i = INDEX[m[2].split()[0]]
+        return ([i], num(m[1])) if i < count else None
+    m = re.fullmatch(LEAD + rf"({ITEM}(?:(?:\s*(?:,|and|&|\+)\s*|\s+)(?:the )?(?:(?:option|number) )?{ITEM})*)(?: (?:please|too|both|options?|as well))*", text)
+    if m:
+        found = [INDEX[x.split()[0]] for x in re.findall(ITEM, m[1])]
+        found = [i for i in dict.fromkeys(found) if i < count]
+        return (found, None) if found else None
+    m = re.fullmatch(LEAD + r"(cheapest|fastest|quickest|best|top rated|spiciest)(?: one)?(?: please)?", text)
+    if m:
+        key = {"cheapest": lambda d: -d["price"], "fastest": lambda d: -core.eta(u, d), "quickest": lambda d: -core.eta(u, d),
+               "spiciest": lambda d: d["spice_level"]}.get(m[1], lambda d: d["rating"])
+        return [max(range(count), key=lambda i: key(cards[i]))], None
+
+
+def pick(u, s, call, sel, opts):
+    """Order the chosen options. Different restaurants become separate orders, each needing its own yes."""
+    indexes, qty = sel
+    n = qty or opts["qty"]
+    if not 1 <= n <= 20:
+        return "I can order 1 to 20 of a dish. How many would you like?"
+    chosen = [DISH[opts["ids"][i]] for i in indexes]
+    fine = [d for d in chosen if d in safe_dishes(u, n, max_total=10 ** 9)]
+    if len(fine) < len(chosen):
+        s["options"] = None
+        return suggest(u, s, lead="Some of those no longer fit your limits. Here are ones that do.", qty=n)
+    groups = OrderedDict()
+    for d in fine:
+        groups.setdefault(d["restaurant_id"], []).append((d, n))
+    groups = list(groups.values())
+    budget = u["budget"]
+    if budget and any(budget < total_of(sum(d["price"] * q for d, q in g)) <= 2000 for g in groups):
+        return f"Together those go over your ₹{budget:g} budget. Pick one, or tell me a higher budget."
+    s["queue"], s["combine"] = groups[1:], None
+    out = _order(u, s, call, groups[0], opts["append"])
+    if len(groups) > 1:
+        head = f"Those come from {len(groups)} restaurants, so it's {len(groups)} orders with {len(groups)} delivery fees. I'll confirm them one at a time. "
+        both = combined(u, fine, n)
+        if both:
+            s["combine"] = both
+            total = total_of(sum(d["price"] * q for d, q in both))
+            apart = sum(total_of(sum(d["price"] * q for d, q in g)) for g in groups)
+            head += f"Tip: {REST[both[0][0]['restaurant_id']]['name']} has all of these for ₹{total} in one delivery (instead of ₹{apart}). Say \"combine\" for that. "
+        out = head + out
+    return out
+
+
+def combined(u, dishes, n):
+    """The same dishes from a single restaurant, if one exists."""
+    names = [base(d) for d in dishes]
+    pool = safe_dishes(u)
+    best = None
+    for rid in {d["restaurant_id"] for d in pool}:
+        menu = [d for d in pool if d["restaurant_id"] == rid]
+        found = [max((d for d in menu if base(d) == name), key=lambda d: d["rating"], default=None) for name in names]
+        if all(found):
+            total = total_of(sum(d["price"] * n for d in found))
+            if (not u["budget"] or total <= u["budget"]) and (best is None or total < best[0]):
+                best = (total, [(d, n) for d in found])
+    return best[1] if best else None
+
+
+def compare(u, s, text, opts):
+    ids = opts["ids"]
+    named = [INDEX[x.split()[0]] for x in re.findall(r"\b(?:1st|2nd|3rd|[123]|first|second|third|two|three)\b", text)]
+    named = [i for i in dict.fromkeys(named) if i < len(ids)]
+    named = named if len(named) > 1 else list(range(len(ids)))
+    ds = {i: DISH[ids[i]] for i in named}
+    if "cheap" in text:
+        key, why = (lambda d: (-d["price"], d["rating"])), "it costs the least"
+    elif re.search(r"fast|quick", text):
+        key, why = (lambda d: (-core.eta(u, d), d["rating"])), "it arrives soonest"
+    elif "spic" in text:
+        key, why = (lambda d: (d["spice_level"], d["rating"])), "it is the spiciest"
+    else:
+        key, why = (lambda d: (d["rating"], -d["price"], -core.eta(u, d))), None
+    win = max(named, key=lambda i: key(ds[i]))
+    d = ds[win]
+    if why is None:
+        why = "it has the best rating" if all(d["rating"] > ds[i]["rating"] for i in named if i != win) else "it gives the best mix of rating, price and speed"
+    rows = " | ".join(f"{i + 1}) {ds[i]['name']}: ★{ds[i]['rating']}, ₹{total_of(ds[i]['price'] * opts['qty'])}, {core.eta(u, ds[i])} min, spice {ds[i]['spice_level']}/5" for i in named)
+    note = " The database has no nutrition data, so I can't judge which is healthier." if "health" in text else ""
+    return f"{rows}. I'd take {win + 1}) {d['name']} because {why}.{note} Say \"{win + 1}\" to order it."
+
+
+def retrieve(u, s, query, k=12, max_total=None, max_minutes=None, spicy=False):
+    """Retrieval step for the AI layer: the dishes most relevant to a query that are safe for this user."""
+    eu = effective(u, s)
+    words = {stem(w) for w in re.findall(r"[a-z]+", str(query).lower())} - STOP
+    def score(d):
+        r = REST[d["restaurant_id"]]
+        text = set(re.findall(r"[a-z]+", f"{d['name']} {r['name']} {r['cuisine']}".lower()))
+        kind = (words & {"dessert", "sweet"} and base(d) in DESSERTS) or ("snack" in words and base(d) in SNACKS)
+        return (len(words & text) * 2 + bool(kind) * 2, d["rating"], -d["price"])
+    out, count = [], {}
+    for d in sorted(safe_dishes(eu, 1, max_total, max_minutes), key=score, reverse=True):
+        if spicy and d["spice_level"] < 3:
+            continue
+        if count.get(base(d), 0) < 2:
+            count[base(d)] = count.get(base(d), 0) + 1
+            out.append(card(eu, d))
+        if len(out) == k:
+            break
+    return out
+
+
+def tool(u, name, args, conv="default"):
+    """Actions the AI layer may take. There is deliberately no tool that places an order."""
+    s = state(u, conv)
+    eu = effective(u, s)
+    args = args if isinstance(args, dict) else {}
+    if name == "find_dishes":
+        return {"dishes": retrieve(u, s, args.get("query", ""), 8, args.get("max_total"), args.get("max_minutes"), bool(args.get("spicy")))}
+    if name == "show_options":
+        ok = {d["id"] for d in safe_dishes(eu)}
+        ids = [i for i in args.get("dish_ids", []) if i in ok][:3]
+        if not ids:
+            return {"error": "none of those dishes are safe and available"}
+        s["options"] = {"ids": ids, "qty": 1, "append": False}
+        return {"shown": [card(eu, DISH[i]) for i in ids]}
+    if name == "add_to_cart":
+        items = [(DISH.get(x.get("dish_id")), x.get("quantity", 1)) for x in args.get("items", []) if isinstance(x, dict)]
+        ok = {d["id"] for d in safe_dishes(eu)}
+        if not items or any(not d or d["id"] not in ok or type(n) is not int or not 1 <= n <= 20 for d, n in items):
+            return {"error": "use safe dish ids from find_dishes, quantity 1-20"}
+        if len({d["restaurant_id"] for d, _ in items}) > 1:
+            return {"error": "one call may only hold dishes from one restaurant"}
+        s["queue"], s["combine"] = [], None
+        try:
+            return {"cart": _order(eu, s, lambda _, fn, *a: fn(*a), items, False), "note": "The user must say YES before anything is ordered."}
+        except Err as e:
+            s["conf"] = e.body["error"].get("confirmation_id")
+            return {"error": e.body["error"]["message"]}
+    return {"error": "unknown tool"}

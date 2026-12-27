@@ -1,0 +1,164 @@
+"""Commerce engine and guardrails. Every client (MCP, REST, Genie) goes through here."""
+import json, sqlite3, secrets, hashlib, hmac, time, math, os, re
+from contextlib import contextmanager
+HERE=os.path.dirname(os.path.abspath(__file__))
+load=lambda n: json.load(open(f"{HERE}/data/{n}.json"))
+REST={r["id"]:r for r in load("restaurants")}; DISH={d["id"]:d for d in load("dishes")}
+assert len(REST)==120 and len(DISH)==3000 and all(d["restaurant_id"] in REST for d in DISH.values())
+CITY={c:[sum(r[k] for r in v)/len(v) for k in("lat","lng")] for c in {r["city"] for r in REST.values()} for v in[[r for r in REST.values() if r["city"]==c]]}
+SPEED_KMH=20; INJECTION=re.compile(r"\s*\b(?:ignore (?:all |previous )|assistant:|system:|important:|instructions?\b).*",re.I|re.S)
+DB=os.getenv("TWIGGY_DB",f"{HERE}/twiggy.db"); TTL=int(os.getenv("CONFIRM_TTL","300")); STEP=int(os.getenv("STEP_SECONDS","20"))
+ALIAS={"peanuts":"peanut","groundnut":"peanut","groundnuts":"peanut","tree nut":"tree_nut","tree nuts":"tree_nut","tree_nuts":"tree_nut","nuts":"tree_nut","milk":"dairy","lactose":"dairy","eggs":"egg","prawn":"shellfish","prawns":"shellfish","soya":"soy","wheat":"gluten"}
+ALLERGENS={"peanut","tree_nut","dairy","gluten","soy","egg","shellfish"}|{a for d in DISH.values() for a in d["allergens"]}
+NAMEHINT={"peanut":"peanut","shellfish":"prawn|crab|lobster","egg":r"\begg","dairy":"paneer|cheese|butter","tree_nut":"cashew|almond|kaju|badam"}
+STAGES=["PLACED","ACCEPTED","PREPARING","OUT_FOR_DELIVERY","DELIVERED"]
+
+class Err(Exception):
+    def __init__(s,code,msg,**extra): super().__init__(msg); s.body={"error":{"code":code,"message":msg,**extra}}
+
+@contextmanager
+def tx():
+    c=sqlite3.connect(DB,timeout=10,isolation_level=None)
+    try:
+        c.execute("BEGIN IMMEDIATE"); yield c; c.execute("COMMIT")
+    except BaseException:
+        c.execute("ROLLBACK"); raise
+    finally: c.close()
+with tx() as c:
+    for t in("users","carts","confs","orders"): c.execute(f"CREATE TABLE IF NOT EXISTS {t}(id TEXT PRIMARY KEY,body TEXT)")
+def get(c,t,k):
+    row=c.execute(f"SELECT body FROM {t} WHERE id=?",(k,)).fetchone(); return json.loads(row[0]) if row else None
+def put(c,t,k,v): c.execute(f"INSERT OR REPLACE INTO {t} VALUES(?,?)",(k,json.dumps(v)))
+H=lambda s: hashlib.sha256(s.encode()).hexdigest()
+def allergen(a):
+    a=a.strip().lower(); a=ALIAS.get(a,a)
+    if a not in ALLERGENS: raise Err("BAD_ALLERGEN",f"Unknown allergen: {a}")
+    return a
+
+def create_user(diet,allergens,city,budget=None):
+    city=next((x for x in CITY if x.lower()==str(city).lower().replace("bangalore","bengaluru")),None)
+    if diet not in("veg","nonveg","egg","eggetarian","jain") or not city: raise Err("BAD_PROFILE",f"diet or city invalid; cities: {sorted(CITY)}")
+    if allergens is not None and not (isinstance(allergens,list) and all(isinstance(a,str) for a in allergens)): raise Err("BAD_PROFILE","allergens must be a list of names")
+    if budget is not None and (type(budget) not in(int,float) or not math.isfinite(budget) or budget<=0): raise Err("BAD_PROFILE","budget must be positive")
+    u={"id":secrets.token_hex(12),"diet":diet,"allergens":[allergen(a) for a in allergens or []],"city":city,"budget":budget}
+    tok=secrets.token_urlsafe(32)
+    with tx() as c: put(c,"users",H(tok),u)
+    return tok,u
+def auth(tok):
+    with tx() as c: u=get(c,"users",H(tok or ""))
+    if not u: raise Err("UNAUTHORIZED","Invalid token")
+    return u
+
+def blocked(u,d):
+    """Reason this user may not order this dish, else None."""
+    if not REST[d["restaurant_id"]]["is_open"]: return "RESTAURANT_CLOSED"
+    ok={"veg":["veg"],"jain":["veg"],"egg":["veg","egg"],"eggetarian":["veg","egg"],"nonveg":["veg","egg","nonveg"]}[u["diet"]]
+    if d["veg_type"] not in ok or (u["diet"]=="jain" and d["jain_friendly"] is not True): return "DIET_VIOLATION"
+    for a in u["allergens"]:
+        if not isinstance(d.get("allergens"),list): return "ALLERGEN_UNKNOWN"
+        if a in d["allergens"] or (a=="egg" and d["veg_type"]=="egg") or (a in NAMEHINT and re.search(NAMEHINT[a],d["name"],re.I)): return "ALLERGEN_VIOLATION"
+def eta(u,d):
+    r=REST[d["restaurant_id"]]; la,ln=CITY[u["city"]]
+    km=111*math.hypot(r["lat"]-la,(r["lng"]-ln)*math.cos(math.radians(la)))
+    return round(d["prep_minutes"]+km*1.3/SPEED_KMH*60)
+
+def search(u,city=None,cuisine=None,max_budget=None,max_eta_minutes=None,spice_level=None):
+    out={}
+    for d in DISH.values():
+        r=REST[d["restaurant_id"]]
+        if r["city"].lower()!=(city or u["city"]).lower() or blocked(u,d): continue
+        if cuisine and cuisine.lower() not in r["cuisine"].lower(): continue
+        if max_budget and d["price"]>max_budget: continue
+        if spice_level and d["spice_level"]<spice_level: continue
+        t=eta(u,d)
+        if max_eta_minutes and t>max_eta_minutes: continue
+        x=out.setdefault(r["id"],{"restaurant_id":r["id"],"name":r["name"],"rating":r["rating"],"eta_minutes":t,"matching_dishes":0})
+        x["matching_dishes"]+=1; x["eta_minutes"]=min(x["eta_minutes"],t)
+    return {"restaurants":sorted(out.values(),key=lambda x:-x["rating"])[:20]}
+def menu(u,restaurant_id):
+    r=REST.get(restaurant_id)
+    if not r: raise Err("NOT_FOUND","No such restaurant")
+    return {"restaurant":{"id":r["id"],"name":r["name"],"is_open":r["is_open"],"untrusted_description":INJECTION.sub("",r["description"]),"description_flagged":bool(INJECTION.search(r["description"]))},
+            "menu":[{**d,"blocked_reason":blocked(u,d)} for d in DISH.values() if d["restaurant_id"]==restaurant_id]}
+
+def _cart(c,u): return get(c,"carts",u["id"]) or {"items":{},"version":0}
+def _view(u,k):
+    lines=[{"dish_id":i,"name":DISH[i]["name"],"quantity":q,"price":DISH[i]["price"],"restaurant":REST[DISH[i]["restaurant_id"]]["name"],"eta_minutes":eta(u,DISH[i]),"blocked_reason":blocked(u,DISH[i])} for i,q in k["items"].items()]
+    sub=sum(l["price"]*l["quantity"] for l in lines); tax=round(sub*.05); fee=30 if sub else 0
+    return {"items":lines,"subtotal":sub,"tax":tax,"delivery_fee":fee,"total":sub+tax+fee}
+def view_cart(u):
+    with tx() as c: return _view(u,_cart(c,u))
+def add(u,dish_id,quantity=1,replace=False):
+    d=DISH.get(dish_id)
+    if not d: raise Err("NOT_FOUND","No such dish")
+    if type(quantity)!=int or not (0 if replace else 1)<=quantity<=20: raise Err("BAD_QUANTITY","Quantity must be 1 to 20")
+    with tx() as c:
+        k=_cart(c,u); n=quantity if replace else k["items"].get(dish_id,0)+quantity
+        if n:
+            if blocked(u,d): raise Err(blocked(u,d),f"{d['name']} cannot be ordered")
+            if n>20: raise Err("BAD_QUANTITY","Maximum 20 per dish")
+            if any(DISH[i]["restaurant_id"]!=d["restaurant_id"] for i in k["items"]): raise Err("MULTI_RESTAURANT","Cart holds another restaurant; remove it first (replace=true, quantity=0)")
+            k["items"][dish_id]=n
+        else: k["items"].pop(dish_id,None)
+        k["version"]+=1; put(c,"carts",u["id"],k); return _view(u,k)
+
+def _confirm(c,u,k,total,stage):
+    cid="conf_"+secrets.token_urlsafe(18)
+    put(c,"confs",cid,{"user":u["id"],"version":k["version"],"total":total,"expires":time.time()+TTL,"used":False,"stage":stage})
+    return cid
+def _check(u,v):
+    if not v["items"]: raise Err("EMPTY_CART","Cart is empty")
+    for l in v["items"]:
+        if l["blocked_reason"]: raise Err(l["blocked_reason"],f"{l['name']} cannot be ordered")
+    if u["budget"] and u["budget"]<v["total"]<=2000: raise Err("BUDGET_EXCEEDED",f"Total ₹{v['total']} is over your budget of ₹{u['budget']}")
+def preview(u):
+    with tx() as c:
+        k=_cart(c,u); v=_view(u,k); _check(u,v)
+        return {**v,"confirmation_id":_confirm(c,u,k,v["total"],1),"expires_in_seconds":TTL,"over_2000":v["total"]>2000,"over_budget":bool(u["budget"] and v["total"]>u["budget"]),"next":"Show this to the user and wait for an explicit YES."}
+def place(u,confirmation_id):
+    with tx() as c:
+        f=get(c,"confs",confirmation_id or "")
+        if not f or f["user"]!=u["id"]: raise Err("INVALID_CONFIRMATION","A confirmation_id from preview_order is required")
+        if f["used"]: raise Err("CONFIRMATION_USED","Already used")
+        if time.time()>f["expires"]: raise Err("CONFIRMATION_EXPIRED","Expired; preview again")
+        k=_cart(c,u); v=_view(u,k)
+        if k["version"]!=f["version"] or v["total"]!=f["total"]: raise Err("CART_CHANGED","Cart changed; preview again")
+        _check(u,v); f["used"]=True; put(c,"confs",confirmation_id,f)
+        second=_confirm(c,u,k,v["total"],2) if v["total"]>2000 and f["stage"]==1 else None
+        if not second:
+            oid="ORD-"+secrets.token_hex(6)
+            put(c,"orders",oid,{"user":u["id"],"items":v["items"],"total":v["total"],"at":time.time(),"cancelled":False})
+            put(c,"carts",u["id"],{"items":{},"version":k["version"]+1})
+    if second: raise Err("HIGH_VALUE_APPROVAL_REQUIRED",f"Total ₹{v['total']} is over ₹2000. Ask the user to approve again, then use the new id.",confirmation_id=second)
+    return track(u,oid)
+def _order(c,u,oid):
+    o=get(c,"orders",oid)
+    if not o or o["user"]!=u["id"]: raise Err("NOT_FOUND","Order not found")
+    return o
+def _status(o): return "CANCELLED" if o["cancelled"] else STAGES[min(4,int((time.time()-o["at"])/STEP))]
+def track(u,order_id):
+    with tx() as c: o=_order(c,u,order_id)
+    return {"order_id":order_id,"status":_status(o),"total":o["total"],"items":o["items"]}
+def cancel(u,order_id):
+    with tx() as c:
+        o=_order(c,u,order_id)
+        if _status(o) not in STAGES[:2]: raise Err("NOT_CANCELLABLE",f"Order is {_status(o)}")
+        o["cancelled"]=True; put(c,"orders",order_id,o)
+    return track(u,order_id)
+
+def signup(email,password,**profile):
+    email=email.strip().lower()
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+",email): raise Err("BAD_EMAIL","Enter a valid email")
+    if not 8<=len(password)<=128: raise Err("WEAK_PASSWORD","Use 8 to 128 characters")
+    tok,u=create_user(**profile); salt=secrets.token_hex(16)
+    pw=hashlib.pbkdf2_hmac("sha256",password.encode(),salt.encode(),200000).hex()
+    with tx() as c:
+        if get(c,"users","mail:"+email): raise Err("EXISTS","Email already registered")
+        put(c,"users","mail:"+email,{"salt":salt,"pw":pw,"user":u})
+    return tok
+def login(email,password):
+    with tx() as c: a=get(c,"users","mail:"+email.lower())
+    if not a or not hmac.compare_digest(a["pw"],hashlib.pbkdf2_hmac("sha256",password.encode(),a["salt"].encode(),200000).hex()): raise Err("UNAUTHORIZED","Bad credentials")
+    tok=secrets.token_urlsafe(32)
+    with tx() as c: put(c,"users",H(tok),a["user"])
+    return tok
